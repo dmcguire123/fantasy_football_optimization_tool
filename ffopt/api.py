@@ -7,12 +7,14 @@ a team id, and they refuse to do anything unless the caller explicitly turns
 off dry run, so a mistyped request can never submit a real transaction.
 """
 
+import time
+
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import constants as C
-from . import history, league_history, scouting, waivers
+from . import history, league_history, live_table, scouting, waivers
 from .config import PROJECT_ROOT, load_settings
 from .espn_client import EspnError, build_lineup_payload
 from .intel.service import IntelService
@@ -65,6 +67,7 @@ def reset_service():
     """Drop the cached service, e.g. after configuration changes or in tests."""
     global _service, _intel
     _intel = None
+    _live_table_cache["body"] = None
     if _service is not None:
         try:
             _service.close()
@@ -163,6 +166,28 @@ def read_league(week: int | None = None):
         "my_team_id": my_team.team_id if my_team else None,
         "teams": [t.to_dict(include_roster=False) for t in league.teams],
     }
+
+
+# The live table is polled every few seconds by every open page, so one
+# fresh ESPN read is shared for this long. Short enough to feel live.
+LIVE_TABLE_TTL_SECONDS = 15
+_live_table_cache = {"at": 0.0, "body": None}
+
+
+@app.get("/api/live-table")
+def read_live_table(refresh: bool = False):
+    """Standings with this week's live scores counted, plus playoff and bottom-two odds."""
+    service = get_service()
+    now = time.monotonic()
+    cached = _live_table_cache["body"]
+    if cached and not refresh and now - _live_table_cache["at"] < LIVE_TABLE_TTL_SECONDS:
+        return cached
+
+    body = live_table.fetch_live_table(service.client, my_team_id=service.settings.team_id)
+    body["fetched_at"] = time.time()
+    _live_table_cache["at"] = now
+    _live_table_cache["body"] = body
+    return body
 
 
 @app.get("/api/teams/{team_id}")

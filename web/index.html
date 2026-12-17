@@ -113,6 +113,38 @@
   .muted { color: var(--muted); }
   pre { background: var(--panel-2); padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; }
   .hidden { display: none; }
+  /* Live table. Zones are marked by a bar on the left edge and a dashed
+     cut line, so the colour is never the only signal. */
+  .lt tr.zone-playoff td:first-child { box-shadow: inset 4px 0 0 var(--good); }
+  .lt tr.zone-bottom td:first-child { box-shadow: inset 4px 0 0 var(--bad); }
+  .lt tr.cut-below td { border-bottom: 2px dashed var(--muted); }
+  .lt tbody tr { background: var(--panel); }
+  .lt tbody tr.me { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+  /* Place changes: flash twice where the team was, slide, then fade out. */
+  .lt tr.swap-flash { animation: lt-swap-flash .55s ease-in-out 2; }
+  @keyframes lt-swap-flash { 50% { background: color-mix(in srgb, var(--warn) 45%, var(--panel)); } }
+  .lt tr.swap-land { animation: lt-swap-land 2.2s ease-out; }
+  @keyframes lt-swap-land { from { background: color-mix(in srgb, var(--warn) 40%, var(--panel)); } }
+  .lt tr.swapping { position: relative; z-index: 2; box-shadow: 0 4px 14px rgba(0, 0, 0, .35); }
+  .lt .move-up { color: var(--good); font-size: 12px; }
+  .lt .move-down { color: var(--bad); font-size: 12px; }
+  .chip { display: inline-block; min-width: 20px; text-align: center; padding: 0 5px; border-radius: 5px;
+    font-size: 12px; font-weight: 700; margin-right: 6px; border: 1px solid var(--line); }
+  .chip.W { background: var(--good); border-color: var(--good); color: #fff; }
+  .chip.L { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .chip.T { background: var(--warn); border-color: var(--warn); color: #fff; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px;
+    border: 1px solid currentColor; white-space: nowrap; }
+  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--bad);
+    margin-right: 6px; vertical-align: middle; animation: lt-pulse 1.6s infinite; }
+  .live-dot.idle { background: var(--muted); animation: none; }
+  @keyframes lt-pulse { 50% { opacity: .3; } }
+  .lt-games { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+  .lt-game { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; background: var(--panel-2); }
+  .lt-game .side { display: flex; justify-content: space-between; gap: 8px; }
+  .lt-game .side.lead { font-weight: 700; }
+  .lt-game .side .num { white-space: nowrap; }
+  .lt-game .proj { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 6px; }
   .subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
   .subtabs button { background: transparent; border: 1px solid var(--line); color: var(--text);
     padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 14px; }
@@ -234,6 +266,7 @@
     <div class="sub" id="league-sub">Loading league…</div>
     <nav>
       <button data-tab="team" class="active">My Team</button>
+      <button data-tab="live">Live Table</button>
       <button data-tab="season">Season</button>
       <button data-tab="players">Players</button>
       <button data-tab="waivers">Waiver Wire</button>
@@ -251,6 +284,7 @@
   <div id="global-error" class="notice err hidden"></div>
 
   <section id="tab-team"></section>
+  <section id="tab-live" class="hidden"></section>
   <section id="tab-season" class="hidden"></section>
   <section id="tab-players" class="hidden"></section>
   <section id="tab-waivers" class="hidden"></section>
@@ -1528,6 +1562,237 @@ async function renderScout() {
   );
 }
 
+// ---------- Live Table tab ----------
+
+// Standings with this week's live scores counted. Refreshes itself while the
+// tab is open; rows that change place flash so the movement is easy to see.
+const LIVE_REFRESH_MS = 30000;
+const live = { timer: null, paused: false, lastPositions: {}, lastBody: null, busy: false, swapTimer: null };
+
+// When places change, the teams involved first flash where they were, then
+// slide to their new places. Reduced-motion users just see the new order.
+const LIVE_FLASH_MS = 1100;
+const LIVE_SLIDE_MS = 1000;
+const liveReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+// One standings row. Position, zone and cut line come from where the row is
+// drawn, so the same team can be drawn at its old place and then its new one.
+function liveRow(row, position, body, extraClass) {
+  const teamCount = body.standings.length;
+  const playoffCut = body.playoff_team_count;
+  const classes = [];
+  if (position <= playoffCut) classes.push("zone-playoff");
+  else if (position > teamCount - body.bottom_count) classes.push("zone-bottom");
+  if (position === playoffCut || position === teamCount - body.bottom_count) classes.push("cut-below");
+  if (row.is_me) classes.push("me");
+  if (extraClass) classes.push(extraClass);
+
+  return el("tr", { class: classes.join(" "), "data-team": String(row.team_id) }, [
+    el("td", { class: "num" }, String(position)),
+    el("td", {}, liveMovement(row)),
+    el("td", {}, [
+      el("div", {}, [row.name, row.is_me ? el("span", { class: "muted" }, " (you)") : null]),
+      el("div", { class: "muted", style: "font-size:12px" }, row.owner_names.join(", ")),
+    ]),
+    el("td", {}, row.record),
+    liveWeekCell(row),
+    el("td", { class: "num" }, fmt(row.points_for, 1)),
+    el("td", { class: "num" }, oddsPct(row.playoff_odds)),
+    el("td", { class: "num" }, oddsPct(row.bottom_odds)),
+    el("td", { class: "hide-sm" }, liveStatusTag(row)),
+  ]);
+}
+
+// Fill the live table body with rows in the given order; teams in markIds
+// get markClass.
+function fillLiveBody(body, order, markIds, markClass) {
+  const tbody = document.querySelector("#tab-live .lt tbody");
+  if (!tbody) return;
+  tbody.replaceChildren(...order.map((row, index) =>
+    liveRow(row, index + 1, body, markIds.has(row.team_id) ? markClass : "")));
+}
+
+// Second half of a place change: note where every row is, redraw in the new
+// order, then start each row at its old spot and let it slide home.
+function slideLiveRows(body, moverIds) {
+  const tbody = document.querySelector("#tab-live .lt tbody");
+  if (!tbody) return;
+
+  const before = {};
+  tbody.querySelectorAll("tr").forEach(tr => { before[tr.dataset.team] = tr.getBoundingClientRect().top; });
+
+  fillLiveBody(body, body.standings, moverIds, "swap-land");
+
+  const moving = [];
+  tbody.querySelectorAll("tr").forEach(tr => {
+    const from = before[tr.dataset.team];
+    if (from === undefined) return;
+    const dy = from - tr.getBoundingClientRect().top;
+    if (Math.abs(dy) < 1) return;
+    tr.style.transition = "none";
+    tr.style.transform = `translateY(${dy}px)`;
+    if (moverIds.has(Number(tr.dataset.team))) tr.classList.add("swapping");
+    moving.push(tr);
+  });
+
+  // Two frames so the browser has drawn the start position before sliding.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    moving.forEach(tr => {
+      tr.style.transition = `transform ${LIVE_SLIDE_MS}ms cubic-bezier(.45,0,.2,1)`;
+      tr.style.transform = "";
+    });
+  }));
+  setTimeout(() => moving.forEach(tr => tr.classList.remove("swapping")), LIVE_SLIDE_MS + 50);
+}
+
+function oddsPct(value) {
+  if (value === null || value === undefined) return "-";
+  if (value > 0 && value < 0.01) return "<1%";
+  if (value < 1 && value > 0.99) return ">99%";
+  return Math.round(value * 100) + "%";
+}
+
+function liveStatusTag(row) {
+  if (row.clinched_playoffs) return el("span", { class: "tag good" }, "Clinched");
+  if (row.locked_in_bottom) return el("span", { class: "tag bad" }, "Bottom two");
+  if (row.eliminated && row.safe_from_bottom) return el("span", { class: "tag muted" }, "Out");
+  if (row.eliminated) return el("span", { class: "tag muted" }, "Out · fighting bottom");
+  if (row.safe_from_bottom) return el("span", { class: "tag warn" }, "In the hunt");
+  return el("span", { class: "tag warn" }, "Alive");
+}
+
+function liveMovement(row) {
+  if (row.movement > 0) return el("span", { class: "move-up", title: `Up from ${row.settled_position}` }, `▲${row.movement}`);
+  if (row.movement < 0) return el("span", { class: "move-down", title: `Down from ${row.settled_position}` }, `▼${-row.movement}`);
+  return el("span", { class: "muted", style: "font-size:12px" }, "–");
+}
+
+function liveWeekCell(row) {
+  if (!row.opponent_name) return el("td", { class: "muted" }, "No game");
+  const chip = row.live_result
+    ? el("span", { class: `chip ${row.live_result}`, title: { W: "Leading", L: "Trailing", T: "Level" }[row.live_result] }, row.live_result)
+    : el("span", { class: "chip", title: "Not started" }, "·");
+  return el("td", {}, [
+    chip,
+    `${fmt(row.live_points, 1)}–${fmt(row.opponent_points, 1)} `,
+    el("span", { class: "muted hide-sm" }, `v ${row.opponent_name}`),
+    row.live_projected != null
+      ? el("div", { class: "muted", style: "font-size:12px" }, `proj ${fmt(row.live_projected, 1)}`)
+      : null,
+  ]);
+}
+
+function liveGame(game) {
+  const sides = [game.away, game.home];
+  const leader = game.away.points === game.home.points ? null
+    : (game.away.points > game.home.points ? game.away.team_id : game.home.team_id);
+  return el("div", { class: "lt-game" }, sides.map(side =>
+    el("div", { class: "side" + (side.team_id === leader ? " lead" : "") }, [
+      el("span", {}, side.name),
+      el("span", { class: "num" }, [
+        fmt(side.points, 1),
+        side.projected != null ? el("span", { class: "proj" }, `proj ${fmt(side.projected, 1)}`) : null,
+      ]),
+    ])));
+}
+
+function drawLiveTable(body) {
+  const target = document.getElementById("tab-live");
+  const rows = body.standings;
+  const playoffCut = body.playoff_team_count;
+
+  // A new draw replaces any place change still being animated.
+  clearTimeout(live.swapTimer);
+
+  const updated = new Date((body.fetched_at || Date.now() / 1000) * 1000).toLocaleTimeString();
+  const weekLabel = body.is_final_regular_week
+    ? `Week ${body.week} · final week of the regular season`
+    : body.is_regular_season
+      ? `Week ${body.week} of ${body.regular_season_weeks}`
+      : `Week ${body.week} · playoffs (regular season is over)`;
+
+  const statusLine = el("div", { class: "row", style: "justify-content:space-between" }, [
+    el("div", {}, [
+      el("span", { class: "live-dot" + (live.paused || !body.kicked_off ? " idle" : "") }),
+      live.paused ? "Paused" : (body.kicked_off ? "Live" : "Waiting for kickoff"),
+      el("span", { class: "muted" }, ` · updated ${updated}` + (live.paused ? "" : " · refreshes every 30s")),
+    ]),
+    el("div", { class: "row" }, [
+      el("button", { class: "action ghost small", onclick: () => refreshLive(true) }, "Refresh now"),
+      el("button", { class: "action ghost small", onclick: () => {
+        live.paused = !live.paused; drawLiveTable(live.lastBody);
+      } }, live.paused ? "Resume" : "Pause"),
+    ]),
+  ]);
+
+  target.innerHTML = "";
+  target.append(
+    el("div", { class: "card" }, [
+      el("h2", {}, `Live table — ${weekLabel}`),
+      statusLine,
+      el("div", { class: "muted", style: "font-size:13px;margin-top:8px" },
+        `Whoever is ahead right now is counted as winning, and this week's points so far are added. ` +
+        `Top ${playoffCut} make the playoffs (green); the bottom ${body.bottom_count} are marked red. ` +
+        `Level on wins goes to total points. Odds come from ${body.simulations.toLocaleString()} simulations of what's left` +
+        (body.weeks_left.length > 1 ? ` (weeks ${body.weeks_left.join(", ")}).` : ` of week ${body.week}.`)),
+    ]),
+    el("div", { class: "card lt" }, table(
+      [{ label: "#", num: true }, "", "Team", "Rec", "This week", { label: "PF", num: true },
+       { label: "Playoffs", num: true }, { label: "Bottom 2", num: true }, { label: "Status", hide: true }],
+      [])),
+    body.matchups.length ? el("div", { class: "card" }, [
+      el("h2", {}, `Week ${body.week} matchups`),
+      el("div", { class: "lt-games" }, body.matchups.map(liveGame)),
+    ]) : null,
+  );
+
+  // Who has changed place since the last draw.
+  const previous = live.lastPositions;
+  const moverIds = new Set(rows
+    .filter(row => previous[row.team_id] !== undefined && previous[row.team_id] !== row.position)
+    .map(row => row.team_id));
+
+  live.lastPositions = {};
+  rows.forEach(row => { live.lastPositions[row.team_id] = row.position; });
+
+  if (!moverIds.size || liveReducedMotion.matches) {
+    fillLiveBody(body, rows, new Set(), "");
+    return;
+  }
+
+  // First the old order, with the teams about to move flashing; then slide.
+  const oldOrder = [...rows].sort((a, b) =>
+    (previous[a.team_id] ?? 99) - (previous[b.team_id] ?? 99));
+  fillLiveBody(body, oldOrder, moverIds, "swap-flash");
+  live.swapTimer = setTimeout(() => slideLiveRows(body, moverIds), LIVE_FLASH_MS);
+}
+
+async function refreshLive(force = false) {
+  if (live.busy) return;
+  live.busy = true;
+  try {
+    const body = await api("/api/live-table" + (force ? "?refresh=true" : ""));
+    live.lastBody = body;
+    drawLiveTable(body);
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    live.busy = false;
+  }
+}
+
+async function renderLive() {
+  const target = document.getElementById("tab-live");
+  target.innerHTML = "<div class='card muted'>Loading live scores…</div>";
+  await refreshLive(true);
+
+  if (live.timer) clearInterval(live.timer);
+  live.timer = setInterval(() => {
+    const visible = !document.getElementById("tab-live").classList.contains("hidden");
+    if (visible && !document.hidden && !live.paused) refreshLive();
+  }, LIVE_REFRESH_MS);
+}
+
 // ---------- League tab ----------
 
 async function renderLeague() {
@@ -2377,7 +2642,7 @@ async function renderHistory() {
 // ---------- Bootstrap ----------
 
 const RENDERERS = {
-  team: renderTeam, season: renderSeason, players: renderPlayers,
+  team: renderTeam, live: renderLive, season: renderSeason, players: renderPlayers,
   waivers: renderWaivers, news: renderNews, value: renderValue, trends: renderTrends,
   scout: renderScout, league: renderLeague, history: renderHistory,
 };
@@ -2412,6 +2677,11 @@ async function start() {
       document.getElementById("league-sub").textContent = "Not configured";
       return;
     }
+
+    // The live table reads its own data, so it need not wait for the full
+    // league load (which can take a while when projections are cold).
+    const wantedFirst = location.hash.slice(1);
+    if (wantedFirst === "live") selectTab("live");
 
     state.league = await api("/api/league");
     document.getElementById("league-name").textContent = state.league.settings.name;

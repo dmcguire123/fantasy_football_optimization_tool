@@ -294,3 +294,12 @@ def test_player_search_and_outlook(http):
     assert outlook["name"] == "Ace Passer"
     assert outlook["future"][0]["week"] == 5
     assert http.get("/api/players/999999/outlook").status_code == 404
+
+
+def test_live_table_ranks_every_team(http):
+    body = http.get("/api/live-table?refresh=true").json()
+
+    assert len(body["standings"]) == 3
+    assert [r["position"] for r in body["standings"]] == [1, 2, 3]
+    assert sum(r["is_me"] for r in body["standings"]) == 1
+    api._live_table_cache["body"] = None
